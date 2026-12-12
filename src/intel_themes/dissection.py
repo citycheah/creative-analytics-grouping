@@ -2,15 +2,33 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import time
 from pathlib import Path
 from typing import Any
 
 import duckdb
 import pandas as pd
-from intel_core.gemini import FinOpsGuard, GeminiMediaClient
+from intel_core.gemini import BudgetExceededError, FinOpsGuard, GeminiMediaClient
 from intel_core.media import MediaStager, compute_format_fit_score
 from intel_core.schemas import DimCreativeAsset, DimCreativeDissection, canonicalize_brand_id
 from intel_core.storage import read_parquet_table, write_parquet_table
+
+logger = logging.getLogger(__name__)
+
+_TRANSIENT_TOKENS = (
+    "503",
+    "429",
+    "unavailable",
+    "rate limit",
+    "rate_limit",
+    "ratelimit",
+    "resource_exhausted",
+    "overloaded",
+    "504",
+    "timeout",
+)
 
 
 def select_unseen_assets(
@@ -54,9 +72,10 @@ def _heuristic_offline_dissection(
     *,
     evaluated_brand_id: str,
     channel_group: str = "meta_paid",
+    ad_copy: str = "",
 ) -> DimCreativeDissection:
     """Deterministic zero-API fallback when running in offline/fixture mode."""
-    uri_low = asset.media_uri.lower()
+    uri_low = f"{asset.media_uri} {ad_copy}".lower()
     raw_brand = canonicalize_brand_id(asset.brand_id_raw) or evaluated_brand_id
     is_offbrand = "reseller" in uri_low or "unauthorized" in uri_low or "counterfeit" in uri_low
     is_comparative = "vs_" in uri_low or "compare" in uri_low
@@ -133,6 +152,8 @@ def run_lakehouse_dissection(
     staging_dir: str | Path | None = None,
     fallback_dissection_path: str | Path | None = None,
     allow_network: bool = False,
+    checkpoint_batch_size: int = 10,
+    transient_backoff_secs: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0),
 ) -> dict[str, Any]:
     """Dissects unseen `dim_creative_asset` rows and merges into `silver/dim_creative_dissection`."""
     root = Path(lakehouse_dir)
@@ -162,6 +183,16 @@ def run_lakehouse_dissection(
             seed_lookup[str(cleaned_seed["media_hash_key"])] = cleaned_seed
 
     stager = MediaStager(staging_dir or (root / "assets_staging"))
+    asset_ctx_path = root / "bronze" / "asset_context.json"
+    asset_ctx_map: dict[str, dict[str, Any]] = {}
+    if asset_ctx_path.exists():
+        try:
+            loaded_ctx = json.loads(asset_ctx_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_ctx, dict):
+                asset_ctx_map = loaded_ctx
+        except Exception:
+            asset_ctx_map = {}
+
     new_records: list[DimCreativeDissection] = []
     client_items: list[
         tuple[DimCreativeAsset, str, str, list[str | Path] | None, dict[str, Any] | None]
@@ -172,32 +203,51 @@ def run_lakehouse_dissection(
         asset = DimCreativeAsset.model_validate(row)
         eval_brand = canonicalize_brand_id(asset.brand_id_raw) or asset.brand_id_raw
         mkey = asset.media_hash_key
+        ctx = asset_ctx_map.get(asset.asset_id, {})
+        channel_group = str(ctx.get("channel_group") or "meta_paid")
+        ad_copy = str(ctx.get("ad_copy") or "")
 
         if gemini_client is not None:
-            staged = stager.stage(
-                asset.media_uri,
-                media_type=asset.media_type,
-                aspect_ratio=asset.aspect_ratio,
-                duration_sec=asset.duration_sec,
-                allow_network=allow_network,
-            )
-            media_paths: list[str | Path] | None = (
-                [staged.storyboard_paths[0]]
-                if staged.storyboard_paths
-                else ([staged.local_path] if staged.local_path else None)
-            )
+            media_paths: list[str | Path] | None = None
+            if "://" not in asset.media_uri and not Path(asset.media_uri).is_absolute():
+                local_img = (root / asset.media_uri).resolve()
+                if local_img.is_file():
+                    media_paths = [local_img]
+            if media_paths is None:
+                staged = stager.stage(
+                    asset.media_uri,
+                    media_type=asset.media_type,
+                    aspect_ratio=asset.aspect_ratio,
+                    duration_sec=asset.duration_sec,
+                    allow_network=allow_network,
+                )
+                media_paths = (
+                    [staged.storyboard_paths[0]]
+                    if staged.storyboard_paths
+                    else ([staged.local_path] if staged.local_path else None)
+                )
+
+            item_context: dict[str, Any] = {
+                "brand_id_raw": asset.brand_id_raw,
+                "media_uri": asset.media_uri,
+                "media_type": asset.media_type,
+                "aspect_ratio": asset.aspect_ratio,
+                "channel_group": channel_group,
+            }
+            if ad_copy:
+                item_context["ad_copy"] = ad_copy
+            if ctx.get("platform_url"):
+                item_context["platform_url"] = ctx["platform_url"]
+            if ctx.get("page_name"):
+                item_context["page_name"] = ctx["page_name"]
+
             client_items.append(
                 (
                     asset,
                     eval_brand,
-                    "meta_paid",
+                    channel_group,
                     media_paths,
-                    {
-                        "brand_id_raw": asset.brand_id_raw,
-                        "media_uri": asset.media_uri,
-                        "media_type": asset.media_type,
-                        "aspect_ratio": asset.aspect_ratio,
-                    },
+                    item_context,
                 )
             )
         elif mkey in seed_lookup:
@@ -206,7 +256,12 @@ def run_lakehouse_dissection(
             new_records.append(DimCreativeDissection.model_validate(seed_row))
         else:
             new_records.append(
-                _heuristic_offline_dissection(asset, evaluated_brand_id=eval_brand)
+                _heuristic_offline_dissection(
+                    asset,
+                    evaluated_brand_id=eval_brand,
+                    channel_group=channel_group,
+                    ad_copy=ad_copy,
+                )
             )
 
     if client_items and gemini_client is not None:
@@ -225,18 +280,83 @@ def run_lakehouse_dissection(
                         str(r["prompt_version"]),
                     )
                 )
-        new_records = gemini_client.dissect_batch(client_items, seen_keys=seen_keys)
+        pending_check_keys = set(seen_keys)
+        pending_count = 0
+        for item in client_items:
+            asset_obj, eval_b, *_ = item
+            pk = (asset_obj.media_hash_key, eval_b, gemini_client.prompt_version)
+            if pk not in pending_check_keys:
+                pending_check_keys.add(pk)
+                pending_count += 1
+        gemini_client.finops.check_preflight(pending_count, est_cost_per_item_usd=0.0005)
 
-    new_df = pd.DataFrame([r.model_dump(mode="python") for r in new_records])
-    combined = (
-        pd.concat([existing_df, new_df], ignore_index=True)
-        if not existing_df.empty
-        else new_df
-    )
-    combined = combined.drop_duplicates(
-        subset=["media_hash_key", "evaluated_brand_id", "prompt_version"], keep="last"
-    )
-    write_parquet_table(combined, diss_out, table_name="dim_creative_dissection")
+        step = max(1, int(checkpoint_batch_size))
+        combined = existing_df.copy()
+        pending_flush: list[DimCreativeDissection] = []
+
+        def _flush() -> None:
+            nonlocal combined
+            if not pending_flush:
+                return
+            batch_df = pd.DataFrame([r.model_dump(mode="python") for r in pending_flush])
+            combined = (
+                pd.concat([combined, batch_df], ignore_index=True)
+                if not combined.empty
+                else batch_df
+            )
+            combined = combined.drop_duplicates(
+                subset=["media_hash_key", "evaluated_brand_id", "prompt_version"], keep="last"
+            )
+            write_parquet_table(combined, diss_out, table_name="dim_creative_dissection")
+            pending_flush.clear()
+
+        try:
+            for item in client_items:
+                batch_records: list[DimCreativeDissection] = []
+                for attempt in range(len(transient_backoff_secs) + 1):
+                    try:
+                        batch_records = gemini_client.dissect_batch([item], seen_keys=seen_keys)
+                        break
+                    except BudgetExceededError:
+                        raise
+                    except Exception as exc:
+                        msg_low = str(exc).lower()
+                        is_transient = any(tok in msg_low for tok in _TRANSIENT_TOKENS)
+                        if not is_transient or attempt >= len(transient_backoff_secs):
+                            raise
+                        delay = float(transient_backoff_secs[attempt])
+                        logger.warning(
+                            "Transient Gemini dissection error for %s (%s); sleeping %.1fs before retry %d/%d",
+                            item[0].asset_id,
+                            exc,
+                            delay,
+                            attempt + 1,
+                            len(transient_backoff_secs),
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
+
+                if not batch_records:
+                    continue
+                for rec in batch_records:
+                    seen_keys.add((rec.media_hash_key, rec.evaluated_brand_id, rec.prompt_version))
+                new_records.extend(batch_records)
+                pending_flush.extend(batch_records)
+                if len(pending_flush) >= step:
+                    _flush()
+        finally:
+            _flush()
+    else:
+        new_df = pd.DataFrame([r.model_dump(mode="python") for r in new_records])
+        combined = (
+            pd.concat([existing_df, new_df], ignore_index=True)
+            if not existing_df.empty
+            else new_df
+        )
+        combined = combined.drop_duplicates(
+            subset=["media_hash_key", "evaluated_brand_id", "prompt_version"], keep="last"
+        )
+        write_parquet_table(combined, diss_out, table_name="dim_creative_dissection")
 
     return {
         "unseen_assets": len(unseen_df),

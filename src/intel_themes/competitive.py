@@ -295,7 +295,14 @@ def run_dynamic_competitive_pipeline(
         " ".join(_to_str_list(r.get("visual_style_tags")) or [str(r.get("aspect_ratio") or "creative")])
         for _, r in valid_df.iterrows()
     ]
-    media_paths = [str(r.get("media_uri") or "") for _, r in valid_df.iterrows()]
+    media_paths: list[str] = []
+    for _, r in valid_df.iterrows():
+        raw_uri = str(r.get("media_uri") or "")
+        if raw_uri and "://" not in raw_uri and not Path(raw_uri).is_absolute():
+            candidate = (root / raw_uri).resolve()
+            media_paths.append(str(candidate) if candidate.is_file() else raw_uri)
+        else:
+            media_paths.append(raw_uri)
 
     txt_mat = embed_text_blocks(concept_texts, dim=384)
     vis_mat = embed_visual_blocks(media_paths, tags_fallback=tags_fallback, dim=1408)
